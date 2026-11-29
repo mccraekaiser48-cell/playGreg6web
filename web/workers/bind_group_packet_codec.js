@@ -271,22 +271,26 @@
 
   function synthLayoutEntryForWgslBinding(b) {
     if (!b) return null;
+    const minBuf =
+      typeof b.minBindingSize === 'number' && Number.isFinite(b.minBindingSize) && b.minBindingSize > 4096
+        ? Math.ceil(b.minBindingSize / 16) * 16
+        : 4096;
     if (b.kind === 'uniform') {
       return {
         binding: b.binding,
-        buffer: { type: 'uniform', hasDynamicOffset: false, minBindingSize: 4096 },
+        buffer: { type: 'uniform', hasDynamicOffset: false, minBindingSize: minBuf },
       };
     }
     if (b.kind === 'read-only-storage') {
       return {
         binding: b.binding,
-        buffer: { type: 'read-only-storage', hasDynamicOffset: false, minBindingSize: 4096 },
+        buffer: { type: 'read-only-storage', hasDynamicOffset: false, minBindingSize: minBuf },
       };
     }
     if (b.kind === 'storage') {
       return {
         binding: b.binding,
-        buffer: { type: 'storage', hasDynamicOffset: false, minBindingSize: 4096 },
+        buffer: { type: 'storage', hasDynamicOffset: false, minBindingSize: minBuf },
       };
     }
     if (b.kind === 'sampler') {
@@ -1177,6 +1181,8 @@
     const usedIndices = handler._scratchRemapUsedIndices;
     usedIndices.clear();
 
+    handler._remapLastUsedDummy = false;
+    handler._remapLastUsedZeroPad = false;
     const entries = new Array(wgslBindings.length);
     for (let i = 0; i < wgslBindings.length; i += 1) {
       const b = wgslBindings[i];
@@ -1192,11 +1198,23 @@
       };
     }
     usedIndices.clear();
+    let usedDummy = Boolean(handler._remapLastUsedDummy);
+    let usedZeroPad = Boolean(handler._remapLastUsedZeroPad);
 
     let remapped = null;
     try {
       remapped = handler.device.createBindGroup({ layout: autoBgl, entries });
-    } catch (_) {
+    } catch (err) {
+      handler.telemetry.bindGroupValidationFallbacks += 1;
+      usedDummy = true;
+      const errDetail =
+        err && typeof err.message === 'string' && err.message.length > 0
+          ? err.message
+          : String(err || 'createBindGroup failed');
+      handler._recordTelemetryWarningOnce(
+        `remap-bg-fallback:${pipelineKey}:${effectiveBgId}`,
+        `auto-layout remap: pipeline ${pipelineKey} bind group ${effectiveBgId} createBindGroup failed (${errDetail}); fell back to dummy bindings`
+      );
       try {
         const fallbackEntries = new Array(wgslBindings.length);
         for (let i = 0; i < wgslBindings.length; i += 1) {
@@ -1216,9 +1234,39 @@
           };
         }
         remapped = handler.device.createBindGroup({ layout: autoBgl, entries: fallbackEntries });
-      } catch (_err2) {
+      } catch (err2) {
+        const err2Detail =
+          err2 && typeof err2.message === 'string' && err2.message.length > 0
+            ? err2.message
+            : String(err2 || 'fallback createBindGroup failed');
+        handler._recordTelemetryWarningOnce(
+          `remap-bg-fallback-failed:${pipelineKey}:${effectiveBgId}`,
+          `auto-layout remap: pipeline ${pipelineKey} bind group ${effectiveBgId} dummy fallback failed (${err2Detail})`
+        );
         remapped = null;
       }
+    }
+
+    if (remapped && typeof remapped === 'object') {
+      if (usedDummy) remapped._hasDummyBindings = true;
+      if (usedZeroPad) remapped._hasZeroPadCbv = true;
+    }
+    const diagTracker = handler.processor && handler.processor._diagnosticsTracker;
+    if (
+      diagTracker &&
+      typeof diagTracker.recordBindGroupFlags === 'function' &&
+      effectiveBgId > 0 &&
+      (usedDummy || usedZeroPad)
+    ) {
+      const prevFlags =
+        typeof diagTracker.getBindGroupFlags === 'function'
+          ? diagTracker.getBindGroupFlags(effectiveBgId) || 0
+          : 0;
+      diagTracker.recordBindGroupFlags(
+        effectiveBgId,
+        (prevFlags & 1) || usedDummy ? 1 : 0,
+        (prevFlags & 2) || usedZeroPad ? 1 : 0
+      );
     }
 
     if (isLiveDesc) {
@@ -1233,16 +1281,31 @@
   }
 
   // Folds r's dynamic offset into a static { buffer, offset, size } binding, clamped so that
-  // offset + size never exceeds the GPUBuffer size; an out-of-bounds offset binds a dummy.
+  // offset + size never exceeds the GPUBuffer size, and widens or zero-pads undersized CBVs/storage
+  // buffers to satisfy the WGSL binding's `minBindingSize`; an unrecoverable OOB offset binds a dummy.
   function remapBufferResourceWithDynamicOffset(handler, r, b, dynOffsets, effectiveBgId) {
     const base = r.resource;
     if (!base || !base.buffer || base.buffer.destroyed === true) {
+      handler._remapLastUsedDummy = true;
       return handler._dummyResource(synthLayoutEntryForWgslBinding(b));
     }
     const dIdx = r && r.hasDynamicOffset ? r.dynamicOffsetIndex : -1;
     const dyn =
       Number.isInteger(dIdx) && dIdx >= 0 && dIdx < dynOffsets.length ? dynOffsets[dIdx] : 0;
     const isUniform = b.kind === 'uniform';
+    const rawMinBinding =
+      b &&
+      typeof b.minBindingSize === 'number' &&
+      Number.isFinite(b.minBindingSize) &&
+      b.minBindingSize > 0
+        ? Math.floor(b.minBindingSize)
+        : 0;
+    const neededMin =
+      rawMinBinding > 0
+        ? isUniform
+          ? rawMinBinding
+          : Math.ceil(rawMinBinding / 4) * 4
+        : 0;
     const maxBindingSize = isUniform
       ? getDeviceLimit(
           handler.device,
@@ -1271,6 +1334,7 @@
         `remap-dyn-offset-unaligned:${effectiveBgId}:${r.binding}:${explicitAlign}`,
         `auto-layout remap: bind group ${effectiveBgId} binding ${r.binding} offset ${effectiveOffset} not aligned to ${explicitAlign}B; using dummy buffer`
       );
+      handler._remapLastUsedDummy = true;
       return handler._dummyResource(synthLayoutEntryForWgslBinding(b));
     }
     const bufferSize =
@@ -1286,8 +1350,10 @@
       const needsClamp = boundSize !== null && boundSize > maxBindingSize;
       const needsStorageAlign =
         !isUniform && boundSize !== null && (boundSize < 4 || boundSize % 4 !== 0);
-      if (!needsClamp && !needsStorageAlign) return base;
+      const needsMinSizeFix = neededMin > 0 && boundSize !== null && boundSize < neededMin;
+      if (!needsClamp && !needsStorageAlign && !needsMinSizeFix) return base;
     }
+    let remaining = null;
     if (bufferSize !== null) {
       if (effectiveOffset >= bufferSize) {
         handler.telemetry.dynamicOffsetClamps += 1;
@@ -1295,9 +1361,10 @@
           `remap-dyn-offset-oob:${effectiveBgId}:${r.binding}`,
           `auto-layout remap: bind group ${effectiveBgId} binding ${r.binding} dynamic offset ${dyn} exceeds buffer size ${bufferSize}; using dummy buffer`
         );
+        handler._remapLastUsedDummy = true;
         return handler._dummyResource(synthLayoutEntryForWgslBinding(b));
       }
-      const remaining = bufferSize - effectiveOffset;
+      remaining = bufferSize - effectiveOffset;
       if (size !== null && size > remaining) {
         size = remaining;
         handler.telemetry.dynamicOffsetClamps += 1;
@@ -1312,16 +1379,77 @@
       }
       if (!isUniform) {
         const storageBound = size !== null ? size : remaining;
-        if (storageBound < 4) {
+        if (storageBound < 4 && neededMin <= 0) {
+          handler._remapLastUsedDummy = true;
           return handler._dummyResource(synthLayoutEntryForWgslBinding(b));
         }
-        if (storageBound % 4 !== 0) {
+        if (storageBound >= 4 && storageBound % 4 !== 0) {
           size = Math.floor(storageBound / 4) * 4;
         }
       }
     } else if (size !== null && size > maxBindingSize) {
       size = isUniform ? maxBindingSize : Math.floor(maxBindingSize / 4) * 4;
     }
+
+    if (neededMin > 0) {
+      const currentBound = size !== null ? size : remaining;
+      if (currentBound !== null && currentBound < neededMin) {
+        if (remaining !== null && remaining >= neededMin && neededMin <= maxBindingSize) {
+          size = neededMin;
+          handler._recordTelemetryWarningOnce(
+            `remap-buffer-widen:${effectiveBgId}:${r.binding}:${neededMin}`,
+            `auto-layout remap: bind group ${effectiveBgId} binding ${r.binding} size widened from ${currentBound}B to minBindingSize ${neededMin}B`
+          );
+        } else {
+          const copyable = remaining !== null ? Math.min(currentBound, remaining) : currentBound;
+          const srcBufId =
+            typeof r.bufferId === 'number' && r.bufferId > 0
+              ? r.bufferId
+              : typeof r.resourceId === 'number' && r.resourceId > 0
+                ? r.resourceId
+                : 0;
+          const paddedBuf =
+            neededMin <= maxBindingSize
+              ? acquireZeroPaddedBufferCopy(
+                  handler,
+                  srcBufId,
+                  base.buffer,
+                  r.bufferUsage,
+                  effectiveOffset,
+                  copyable,
+                  neededMin
+                )
+              : null;
+          if (paddedBuf) {
+            if (dyn > 0) handler.telemetry.dynamicOffsetRemaps += 1;
+            handler.telemetry.undersizedBufferZeroPads =
+              (handler.telemetry.undersizedBufferZeroPads || 0) + 1;
+            handler._remapLastUsedZeroPad = true;
+            handler._recordTelemetryWarningOnce(
+              `remap-buffer-zeropad:${effectiveBgId}:${r.binding}:${neededMin}`,
+              `auto-layout remap: bind group ${effectiveBgId} binding ${r.binding} copied ${copyable}B into zero-padded ${neededMin}B buffer`
+            );
+            return { buffer: paddedBuf, offset: 0, size: neededMin };
+          }
+          handler.telemetry.bindGroupValidationFallbacks += 1;
+          handler._remapLastUsedDummy = true;
+          handler._recordTelemetryWarningOnce(
+            `remap-buffer-undersized:${effectiveBgId}:${r.binding}:${neededMin}`,
+            `auto-layout remap: bind group ${effectiveBgId} binding ${r.binding} buffer (${currentBound}B) smaller than minBindingSize ${neededMin}B; using dummy buffer`
+          );
+          return handler._dummyResource(synthLayoutEntryForWgslBinding(b));
+        }
+      }
+    }
+
+    if (!isUniform) {
+      const finalStorageBound = size !== null ? size : remaining;
+      if (finalStorageBound !== null && finalStorageBound < 4) {
+        handler._remapLastUsedDummy = true;
+        return handler._dummyResource(synthLayoutEntryForWgslBinding(b));
+      }
+    }
+
     if (dyn > 0) handler.telemetry.dynamicOffsetRemaps += 1;
     const folded = { buffer: base.buffer, offset: effectiveOffset };
     if (size !== null) folded.size = size;
@@ -1445,6 +1573,7 @@
         return fallbackSampler;
       }
     }
+    handler._remapLastUsedDummy = true;
     return handler._dummyResource(synthLayoutEntryForWgslBinding(b));
   }
 
@@ -1607,6 +1736,216 @@
       }
     }
     return fallbackEntries;
+  }
+
+  // ---- Bounded cached zero-padded CBV/storage buffer copies (#2221/#2226 parity) ----
+
+  const MAX_PADDED_BUFFER_CACHE_ENTRIES = 256;
+  const MAX_PADDED_BUFFER_BYTES = 1024 * 1024;
+  const GPU_BUFFER_USAGE_COPY_SRC = 0x0004;
+
+  function retireOrDestroyPaddedBuffer(handler, paddedBuf, paddedSize) {
+    if (!paddedBuf || paddedBuf.destroyed === true) return;
+    const processor = handler && handler.processor;
+    if (processor && typeof processor._retireOrDestroyGpuResource === 'function') {
+      try {
+        processor._retireOrDestroyGpuResource(paddedBuf, paddedSize || paddedBuf.size || 0);
+        return;
+      } catch (_) {
+        // Fall back to direct destroy on mock processors.
+      }
+    }
+    if (typeof paddedBuf.destroy === 'function') {
+      try {
+        paddedBuf.destroy();
+      } catch (_) {
+        // Ignore teardown errors on evicted/destroyed padded buffers.
+      }
+    }
+  }
+
+  function removePaddedBufferFromSourceIndex(handler, record) {
+    const bySource = handler && handler._paddedBuffersBySourceId;
+    if (!bySource || !record) return;
+    const set = bySource.get(record.resourceId);
+    if (!set) return;
+    set.delete(record);
+    if (set.size === 0) {
+      bySource.delete(record.resourceId);
+    }
+  }
+
+  function evictPaddedBuffersForSource(handler, resourceId) {
+    const bySource = handler && handler._paddedBuffersBySourceId;
+    if (!bySource || bySource.size === 0) return 0;
+    const set = bySource.get(resourceId);
+    if (!set || set.size === 0) return 0;
+    bySource.delete(resourceId);
+    const cache = handler._paddedBufferCache;
+    let evicted = 0;
+    for (const rec of set) {
+      if (cache && rec.cacheKey !== undefined) {
+        cache.delete(rec.cacheKey);
+      }
+      retireOrDestroyPaddedBuffer(handler, rec.buffer, rec.paddedSize);
+      evicted += 1;
+    }
+    return evicted;
+  }
+
+  function syncPaddedBuffersForWrite(handler, processor, resourceId, dstOffset, data) {
+    const bySource = handler && handler._paddedBuffersBySourceId;
+    if (!bySource || bySource.size === 0) return 0;
+    const set = bySource.get(resourceId);
+    if (!set || set.size === 0) return 0;
+    const dataLen = data && typeof data.byteLength === 'number' ? data.byteLength : 0;
+    if (dataLen <= 0) return 0;
+    const writeEnd = dstOffset + dataLen;
+    let synced = 0;
+    for (const rec of set) {
+      const twin = rec.buffer;
+      if (!twin || twin.destroyed === true) continue;
+      const twinStart = rec.srcOffset;
+      const twinEnd = twinStart + rec.paddedSize;
+      const ovStart = dstOffset > twinStart ? dstOffset : twinStart;
+      const ovEnd = writeEnd < twinEnd ? writeEnd : twinEnd;
+      if (ovEnd <= ovStart) continue;
+      const twinDstOffset = ovStart - twinStart;
+      if (twinDstOffset % 4 !== 0) continue;
+      const slice =
+        ovStart === dstOffset && ovEnd === writeEnd
+          ? data
+          : data.subarray(ovStart - dstOffset, ovEnd - dstOffset);
+      if (processor._stagingHelper && typeof processor._stagingHelper.writeBuffer === 'function') {
+        processor._stagingHelper.writeBuffer(processor, twin, twinDstOffset, slice);
+      } else if (
+        processor._resourceOps &&
+        typeof processor._resourceOps._writeBufferChunkedDirect === 'function'
+      ) {
+        processor._resourceOps._writeBufferChunkedDirect(processor, twin, twinDstOffset, slice);
+      } else if (
+        processor.device &&
+        processor.device.queue &&
+        typeof processor.device.queue.writeBuffer === 'function'
+      ) {
+        processor.device.queue.writeBuffer(twin, twinDstOffset, slice);
+      } else {
+        continue;
+      }
+      synced += 1;
+    }
+    if (synced > 0 && handler.telemetry) {
+      handler.telemetry.paddedBufferWriteSyncs =
+        (handler.telemetry.paddedBufferWriteSyncs || 0) + synced;
+    }
+    return synced;
+  }
+
+  function acquireZeroPaddedBufferCopy(
+    handler,
+    resourceId,
+    srcBuffer,
+    srcUsage,
+    bufOffset,
+    copyBytes,
+    neededMin
+  ) {
+    if (!handler || !handler.device || typeof handler.device.createBuffer !== 'function') {
+      return null;
+    }
+    if (neededMin <= 0 || neededMin > MAX_PADDED_BUFFER_BYTES) {
+      return null;
+    }
+    if (typeof srcUsage === 'number' && (srcUsage & GPU_BUFFER_USAGE_COPY_SRC) === 0) {
+      return null;
+    }
+    const processor = handler.processor;
+    const encoder =
+      processor && typeof processor._ensurePendingEncoder === 'function'
+        ? processor._ensurePendingEncoder()
+        : null;
+    if (!encoder || typeof encoder.copyBufferToBuffer !== 'function') {
+      return null;
+    }
+    const alignedCopy = Math.floor(Math.max(0, copyBytes) / 4) * 4;
+    if (alignedCopy <= 0 || bufOffset % 4 !== 0) {
+      return null;
+    }
+    const paddedSize = Math.max(16, Math.ceil(neededMin / 16) * 16);
+    if (!handler._paddedBufferCache) {
+      handler._paddedBufferCache = new Map();
+    }
+    if (!handler._paddedBuffersBySourceId) {
+      handler._paddedBuffersBySourceId = new Map();
+    }
+    const cache = handler._paddedBufferCache;
+    const bySource = handler._paddedBuffersBySourceId;
+    const keyResourceId = resourceId > 0 ? resourceId : `anon:${srcBuffer.size || 0}`;
+    const cacheKey = `${keyResourceId}:${bufOffset}:${paddedSize}`;
+    const existing = cache.get(cacheKey);
+    let paddedBuf = existing && existing.buffer ? existing.buffer : existing;
+    if (paddedBuf && paddedBuf.destroyed !== true) {
+      if (cache.size > 1) {
+        cache.delete(cacheKey);
+        cache.set(cacheKey, existing);
+      }
+    } else {
+      if (existing) {
+        cache.delete(cacheKey);
+        if (existing.resourceId !== undefined) {
+          removePaddedBufferFromSourceIndex(handler, existing);
+        }
+      }
+      try {
+        paddedBuf = handler.device.createBuffer({
+          size: paddedSize,
+          usage: GPU_BUFFER_USAGE_UNIFORM_STORAGE_COPY_DST,
+        });
+      } catch (_) {
+        return null;
+      }
+      if (!paddedBuf) return null;
+      const record = {
+        buffer: paddedBuf,
+        resourceId,
+        srcOffset: bufOffset,
+        paddedSize,
+        cacheKey,
+      };
+      cache.set(cacheKey, record);
+      if (resourceId > 0) {
+        let srcSet = bySource.get(resourceId);
+        if (!srcSet) {
+          srcSet = new Set();
+          bySource.set(resourceId, srcSet);
+        }
+        srcSet.add(record);
+      }
+      while (cache.size > MAX_PADDED_BUFFER_CACHE_ENTRIES) {
+        const oldestKey = cache.keys().next().value;
+        if (oldestKey === undefined) break;
+        const oldestRec = cache.get(oldestKey);
+        cache.delete(oldestKey);
+        if (oldestRec && oldestRec.resourceId !== undefined) {
+          removePaddedBufferFromSourceIndex(handler, oldestRec);
+        }
+        const oldestBuf = oldestRec && oldestRec.buffer ? oldestRec.buffer : oldestRec;
+        retireOrDestroyPaddedBuffer(
+          handler,
+          oldestBuf,
+          oldestRec && oldestRec.paddedSize ? oldestRec.paddedSize : 0
+        );
+      }
+    }
+    try {
+      encoder.copyBufferToBuffer(srcBuffer, bufOffset, paddedBuf, 0, alignedCopy);
+      if (processor) {
+        processor._hasPendingUploadCommands = true;
+      }
+    } catch (_) {
+      return null;
+    }
+    return paddedBuf;
   }
 
   // ---- CreateBindGroup2, SetBindGroup2, CreateSampler2 ----
@@ -2571,6 +2910,7 @@
         }
         if (samplerComparison !== null) descEntry.comparison = samplerComparison;
         if (type === BIND_RESOURCE_TYPE.BUFFER && !descIsDummy) {
+          if (resourceId !== 0) descEntry.bufferId = resourceId;
           if (bufferSizeKnown !== null) descEntry.bufferSize = bufferSizeKnown;
           // W101: remember which setBindGroup dynamicOffsets slot (root-constant ring offset)
           // applies to this buffer so layout:'auto' remapping can fold it into the static offset.
@@ -3073,6 +3413,9 @@
     dummyResource,
     fallbackResourceForLayoutEntry,
     buildAllDummyEntriesForLayout,
+    acquireZeroPaddedBufferCopy,
+    evictPaddedBuffersForSource,
+    syncPaddedBuffersForWrite,
     createBindGroup,
     sanitizeExplicitDynamicOffsets,
     setBindGroup,

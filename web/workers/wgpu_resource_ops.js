@@ -2009,6 +2009,11 @@
         processor._invalidateBindGroupReuseFor(`buf:${id}`, existing);
         this._pruneBindGroupMetaForResource(processor, `buf:${id}`, existing);
         this._dropShadowBufferIfNotReplaying(processor, id);
+        const rsExt =
+          processor.extension || processor.renderStateProcessor || processor._renderStatePackets || null;
+        if (rsExt && typeof rsExt.invalidatePaddedBuffersForSource === 'function') {
+          rsExt.invalidatePaddedBuffersForSource(id);
+        }
         const meta = processor._bufferMeta.get(id);
         const trackedBytes =
           meta && typeof meta.byteSize === 'number' && meta.byteSize > 0 ? meta.byteSize : 0;
@@ -2117,6 +2122,16 @@
         processor._stagingHelper.writeBuffer(processor, buffer, dstOffset, data);
       } else {
         this._writeBufferChunkedDirect(processor, buffer, dstOffset, data);
+      }
+      const rsExt =
+        processor.extension || processor.renderStateProcessor || processor._renderStatePackets || null;
+      if (
+        rsExt &&
+        rsExt._paddedBuffersBySourceId &&
+        rsExt._paddedBuffersBySourceId.size > 0 &&
+        typeof rsExt.syncPaddedBuffersForWrite === 'function'
+      ) {
+        rsExt.syncPaddedBuffersForWrite(id, dstOffset, data);
       }
     }
 
@@ -2808,6 +2823,16 @@
           label: `shaderModule:${id}`,
         });
       }
+      // Retain graphics VS & FS WGSL before >4 KiB metadata compaction so CreateRenderPipeline2 can
+      // run VS->PS inter-stage compatibility patching and fragment output location inspection even
+      // in ranged shader-pack mode (strictly LRU-bounded for #1077 memory hygiene).
+      if (
+        (entry.stage === SHADER_STAGE.VERTEX || entry.stage === SHADER_STAGE.FRAGMENT) &&
+        typeof code === 'string' &&
+        code.length > 0
+      ) {
+        this._retainGraphicsInterstageCode(processor, id, entry, code);
+      }
       // #1077: Release full WGSL text after GPUShaderModule compilation, retaining only a compact
       // metadata stub (@group(0) bindings + stage entry points) for downstream pipeline creation.
       if (
@@ -2816,8 +2841,81 @@
         entry.code.length > this._compactWgslThresholdChars
       ) {
         entry.code = this._compactWgslForMetadata(entry.code);
+        entry._wasCompacted = true;
       }
       return entry;
+    }
+
+    _retainGraphicsInterstageCode(processor, id, entry, code) {
+      if (!entry || typeof code !== 'string' || code.length === 0) return;
+      if (entry.stage === SHADER_STAGE.FRAGMENT) {
+        const pipeCodec =
+          (typeof globalThis !== 'undefined' && globalThis.PlayGta6PipelinePacketCodec) || null;
+        if (pipeCodec && typeof pipeCodec.parseWgslFragmentOutputLocations === 'function') {
+          const parsedOuts = pipeCodec.parseWgslFragmentOutputLocations(code, entry.entryPoint || null);
+          if (parsedOuts instanceof Set) {
+            entry._fragmentOutputLocations = parsedOuts;
+          }
+        }
+      }
+      // Small shaders are not compacted by _compactWgslForMetadata, so entry.code already holds the
+      // full text; still expose _interstageCode only when compaction will strip entry.code or when
+      // code differs from entry.code (e.g. RT BVH prelude), bounded by a 24 MiB / 1024-entry LRU.
+      const willCompact =
+        entry.source !== 'builtin' &&
+        typeof entry.code === 'string' &&
+        entry.code.length > this._compactWgslThresholdChars;
+      if (!willCompact && entry.code === code) {
+        entry._interstageCode = code;
+        return;
+      }
+      const MAX_INTERSTAGE_CODE_BYTES = 24 * 1024 * 1024;
+      const MAX_INTERSTAGE_CODE_ENTRIES = 1024;
+      const byteLen = code.length;
+      if (byteLen > MAX_INTERSTAGE_CODE_BYTES) return;
+      if (!processor._interstageCodeLru) {
+        processor._interstageCodeLru = new Map();
+        processor._interstageCodeBytes = 0;
+      }
+      const lru = processor._interstageCodeLru;
+      const prev = lru.get(id);
+      if (prev) {
+        lru.delete(id);
+        processor._interstageCodeBytes = Math.max(0, (processor._interstageCodeBytes || 0) - prev.bytes);
+      }
+      while (
+        lru.size > 0 &&
+        (lru.size >= MAX_INTERSTAGE_CODE_ENTRIES ||
+          (processor._interstageCodeBytes || 0) + byteLen > MAX_INTERSTAGE_CODE_BYTES)
+      ) {
+        const oldestId = lru.keys().next().value;
+        if (oldestId === undefined) break;
+        const oldest = lru.get(oldestId);
+        lru.delete(oldestId);
+        if (oldest) {
+          processor._interstageCodeBytes = Math.max(
+            0,
+            (processor._interstageCodeBytes || 0) - oldest.bytes
+          );
+          if (oldest.entry && oldest.entry._interstageCode) {
+            oldest.entry._interstageCode = null;
+          }
+        }
+      }
+      entry._interstageCode = code;
+      lru.set(id, { entry, bytes: byteLen });
+      processor._interstageCodeBytes = (processor._interstageCodeBytes || 0) + byteLen;
+    }
+
+    _releaseGraphicsInterstageCode(processor, id) {
+      if (!processor || !processor._interstageCodeLru) return;
+      const prev = processor._interstageCodeLru.get(id);
+      if (!prev) return;
+      processor._interstageCodeLru.delete(id);
+      processor._interstageCodeBytes = Math.max(0, (processor._interstageCodeBytes || 0) - prev.bytes);
+      if (prev.entry) {
+        prev.entry._interstageCode = null;
+      }
     }
 
     triggerLazyRangedShaderResolve(processor, id, entry) {
@@ -5611,6 +5709,7 @@
         destroyedShader.lazyRanged = null;
         processor._liveDeferredRangedShaderCount = Math.max(0, processor._liveDeferredRangedShaderCount - 1);
       }
+      this._releaseGraphicsInterstageCode(processor, id);
       processor.shaderModules.delete(id);
       processor._shaderModuleGenerations.delete(id);
       processor._inFlightRangedShaders.delete(id);
