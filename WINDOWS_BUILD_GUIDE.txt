@@ -1,0 +1,722 @@
+================================================================================
+ PlayGreg6Web -- COMPLETE WINDOWS 11 BUILD GUIDE (beginner friendly)
+================================================================================
+ Last checked against the repository at commit 4b91136 (branch: main).
+ Everything here is plain PowerShell. Copy one line at a time, press Enter,
+ read the result, then copy the next line.
+
+ WHAT THIS GUIDE BUILDS
+ ----------------------
+ Four things, in this order:
+   1. web\dist\runtime.wasm        the browser runtime (Wasm64, memory64+pthreads)
+   2. web\dist\guest_manifest.json the list of game modules the loader boots
+      web\dist\guest_part_0.wasm   (and more guest_part_N.wasm if split)
+      web\dist\runtime.js          the Emscripten JS glue for the runtime
+   3. local-data\bootset.json      the "read these byte ranges first" prefetch list
+      local-data\data-manifest.json
+   4. a fresh std shader pack (*.wgsl.pack + *.reflect.json) built by the CURRENT
+      shader translator. This is the one that carries the #2215 / #2217
+      black-geometry fixes: an older pack does NOT have them.
+
+ HONEST EXPECTATIONS (read this before you spend hours)
+ ------------------------------------------------------
+ * This project is experimental. On the current code the boot reaches the
+   in-world 3D scene and the intro text, but the 3D scene is still black and
+   runs at roughly 1 fps, and long runs can end on a GPU hang inside compute
+   pass 0x56d744a4394aeb41. docs\STATUS.md is the source of truth. You are
+   building a research build, not a playable game.
+ * You must own the game. No game files are in the repository, and none may be
+   committed. Everything derived from your copy stays in gitignored folders.
+ * A first full build is slow (tens of minutes to a few hours depending on the
+   machine) and needs about 20-30 GB of free disk. Plan for that.
+ * The 4 commands below are the exact ones from README.md. Steps 3.2 and 3.4
+   add the two prerequisites they assume (a bootset file, and a pipeline dump
+   to translate the shader pack from).
+
+--------------------------------------------------------------------------------
+ SECTION 1. INSTALL THE TOOLS (Windows 11)
+--------------------------------------------------------------------------------
+
+ 1.1  Open PowerShell.
+      Press the Windows key, type  powershell , click "Windows PowerShell".
+      Do NOT use cmd.exe -- the .ps1 scripts and $env: variables in this guide
+      only work in PowerShell.
+
+ 1.2  Allow local scripts to run (one time, current user only).
+      Run this, answer Y:
+
+        Set-ExecutionPolicy -Scope CurrentUser -ExecutionPolicy RemoteSigned
+
+      Then, after you clone the repo (section 2), also run:
+
+        Get-ChildItem .\tools\*.ps1 | Unblock-File
+
+ 1.3  Install the toolchains with winget (one command per line).
+      winget is built into Windows 11. If a package is already installed winget
+      will say so and move on.
+
+        winget install --id Git.Git -e
+        winget install --id Python.Python.3.12 -e
+        winget install --id OpenJS.NodeJS.LTS -e
+        winget install --id Rustlang.Rustup -e
+        winget install --id Kitware.CMake -e
+        winget install --id Ninja-build.Ninja -e
+        winget install --id Google.Chrome -e
+        winget install --id Microsoft.VisualStudio.2022.BuildTools -e --override "--quiet --wait --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended"
+
+      What each one is for:
+        Git            clone/update the repository
+        Python 3.12    every tools\*.py build script
+        Node.js LTS    the JS unit tests (tests\*.mjs)
+        Rust (rustup)  the recompiler, the manifest/bootset tool and the shader
+                       translator (cargo run -p playgta6-shaders ...)
+        CMake          configures the native harness and the Emscripten runtime lib
+        Ninja          a fast build backend CMake can use
+        Chrome         the browser that runs the build (Edge also works)
+        VS Build Tools the C++ compiler + Windows headers (MSVC "cl"). Rust on
+                       Windows and CMake both need it; without it you get
+                       "linker link.exe not found" or "cannot open
+                       'corecrt.h'". The --override above installs the C++
+                       workload quietly without opening the installer UI.
+
+ 1.4  Close PowerShell and open a NEW PowerShell window (so PATH updates apply).
+      Verify every tool:
+
+        git --version
+        python --version
+        node --version
+        cargo --version
+        rustc --version
+        cmake --version
+        ninja --version
+        emcc --version    # <- still fails here, that is expected; section 1.5
+
+      If "python" is not found but "py" works, use  py -3  instead of  python
+      everywhere in this guide.
+
+ 1.5  Install the Emscripten SDK (emsdk).
+      The repository pins Emscripten 7.0.1 (tools\emsdk_locator.py). The build
+      scripts find emsdk three ways: on PATH, via %EMSDK%, or in an "emsdk"
+      folder anywhere under work\ inside the repo. The easiest is the repo-local
+      one -- install it AFTER section 2, but the commands are here so you have
+      them in order:
+
+        cd D:\pg6\playGreg6web
+        git clone https://github.com/emscripten-core/emsdk.git work\emsdk
+        cd work\emsdk
+        .\emsdk.bat install 7.0.1
+        .\emsdk.bat activate 7.0.1
+        .\emsdk_env.bat
+        emcc --version
+
+      Notes:
+      * ".\emsdk.bat install 7.0.1" may print "unknown version". Run
+        ".\emsdk.bat list" and install the newest 7.x it offers instead; the
+        build tool then prints "emsdk: using ... (wanted 7.0.1)" and still works
+        (the locator falls back to the newest install it finds).
+      * ".\emsdk_env.bat" only sets PATH for the CURRENT PowerShell window.
+        Run it again in every new window, or rely on the repo-local
+        work\emsdk auto-detection and never touch PATH at all.
+      * Verify emsdk was picked up by the repo tooling:
+
+        cd D:\pg6\playGreg6web
+        python tools\emsdk_locator.py
+
+      It prints a line like  emsdk: using work\emsdk version 7.0.1  and exits 0.
+      If it prints nothing and exits 1, emsdk was not found -- recheck the path
+      (it must be ...\work\emsdk\upstream\emscripten\emcc).
+
+ 1.6  One-time Git settings for this repo (long paths save you a class of
+      confusing failures on deep build directories):
+
+        git config --global core.longpaths true
+
+--------------------------------------------------------------------------------
+ SECTION 2. GET THE CODE, AND WHERE YOUR GAME FILES GO
+--------------------------------------------------------------------------------
+
+ 2.1  Clone (first time) or update (later).
+
+        mkdir D:\pg6
+        cd D:\pg6
+        git clone https://github.com/mccraekaiser48-cell/playGreg6web.git
+        cd playGreg6web
+
+      Later runs:
+
+        cd D:\pg6\playGreg6web
+        git pull
+
+      Fixed path used throughout this guide:  D:\pg6\playGreg6web
+      If you clone somewhere else, use your own path everywhere.
+
+ 2.2  IMPORTANT: your game files do NOT go into local-data\.
+      The repository is built so that copyrighted files never sit inside the
+      checkout. Put your own copy anywhere OUTSIDE it, for example:
+
+        D:\pg6\game\            <- the package folder (MicrosoftGame.Config,
+                                   the .rpf archives, the .exe, content\ ...)
+        D:\pg6\dump\            <- pipeline dumps written by a native boot
+
+      Then tell the tools where the package is. This writes only the gitignored
+      .env file:
+
+        python tools\local_env.py --set-game "D:\pg6\game"
+
+      And set the executable for this PowerShell window (the .env only stores
+      the package folder; the exe path is an environment variable):
+
+        $env:PLAYGTA6_EXE = "D:\pg6\game\game.exe"
+
+      Replace  game.exe  with the real executable name in your copy.
+      To make the exe variable permanent for future windows:
+
+        [Environment]::SetEnvironmentVariable("PLAYGTA6_EXE", "D:\pg6\game\game.exe", "User")
+
+ 2.3  What DOES go in local-data\ (all generated, all gitignored):
+        local-data\data-manifest.json   file list + sizes of your package
+        local-data\bootset.json         prefetch byte ranges (built in 3.2)
+        local-data\shaders\*.wgsl.pack  staged shader pack (optional copy)
+        .env                            your local paths
+
+      Check the environment was picked up:
+
+        python tools\local_env.py --check
+
+      You want a line like:
+        GTA6_GAME_DIR : OK (D:\pg6\game) [MicrosoftGame.Config=True, rpf=N, exe=N]
+      and "Tools missing" should be empty (emcc included).
+
+ 2.4  Confirm that nothing private can be committed.
+      Run:
+
+        git check-ignore -v local-data\bootset.json web\dist\runtime.wasm .env work
+
+      Each line it prints shows the .gitignore rule that matches. A file that
+      is ignored prints a line; a file that is NOT ignored prints nothing.
+      The rules already present in .gitignore include:
+        local-data/   work/   web/dist/   *.wgsl.pack   *.wasm   .env
+      Then sanity-check the working tree stays clean:
+
+        git status --short
+
+      It should print nothing after a build, even though local-data\ and
+      web\dist\ are now full of files.
+
+--------------------------------------------------------------------------------
+ SECTION 3. THE BUILD -- EXACT COMMANDS
+--------------------------------------------------------------------------------
+
+ These are the four commands from README.md ("Build web\dist from your own
+ copy"), in the same order, with the two extra prerequisite steps marked.
+
+ Run every command from the repository root:
+
+        cd D:\pg6\playGreg6web
+
+ 3.1  (README command 1) Register the game folder.
+
+        python tools\local_env.py --set-game "D:\pg6\game"
+
+      Expected:  Updated .env: GTA6_GAME_DIR
+      Produces:  .env  (a few lines, gitignored)
+
+ 3.2  (prerequisite for the bootset artifact) Generate data-manifest.json and
+      bootset.json. This is a Rust command run through the Python wrapper:
+
+        python tools\prepare_local.py --step bootset
+
+      Expected output looks like this (the wrapper prints the cargo command it
+      runs, the exit status and the output path):
+
+        === playgta6web Local Asset Pipeline ===
+          [OK]   bootset    Generate bootset.json prefetch header list in local-data/
+                 $ cargo run -p playgta6-tools --bin playgta6-manifest -- bootset --game ... --out ...
+                 out   : ...\local-data\bootset.json
+
+      Exit code 0 and an [OK] on the bootset line mean it worked; [FAIL] shows
+      the exit code and the first stderr line.
+      Produces:
+        local-data\data-manifest.json
+        local-data\bootset.json
+      Size check (both are small JSON files, kilobytes to a few MB):
+
+        Get-ChildItem local-data\data-manifest.json, local-data\bootset.json |
+          Select-Object Name, Length
+
+      Hard checks: bootset.json must start with  [  or  {  and parse:
+
+        python -c "import json;d=json.load(open(r'local-data/bootset.json'));print(type(d).__name__, len(d))"
+
+      "Manifest/Bootset: Missing" in the page's readiness panel is fine for
+      plain local play, but the deployed pages build uses bootset.json for the
+      prefetch pass, so build it.
+
+ 3.3  (README command 2) Build the Wasm64 runtime and the guest modules.
+
+        python tools\run_browser_boot.py --build-only
+
+      This single command runs, in order (it prints each stage):
+        * recompiler lift of your executable
+        * PIC runtime library via emcmake/cmake (Emscripten, memory64+pthreads)
+        * tools\build_guest_wasm.py  -> guest Wasm modules + guest_manifest.json
+        * shader pack staging
+        * tools\stage_browser_boot.py -> copies the finished artifacts to web\dist
+      It starts no server and no browser.
+
+      If it complains about a missing executable, pass it explicitly:
+
+        python tools\run_browser_boot.py --build-only --exe "D:\pg6\game\game.exe"
+
+      If it complains that no shader pack exists, either finish step 3.4 first
+      and pass the pack, or point it at an existing one:
+
+        python tools\run_browser_boot.py --build-only --shader-pack "D:\pg6\old\merged.wgsl.pack"
+
+      Produces (the important part):
+        web\dist\runtime.wasm
+        web\dist\runtime.js
+        web\dist\guest_manifest.json
+        web\dist\guest_part_0.wasm  (+ guest_part_1.wasm ... when split)
+
+      Verify:
+
+        Get-ChildItem web\dist | Select-Object Name, Length | Format-Table -AutoSize
+
+      Approximate expected sizes (they depend on your copy -- use them as sanity
+      checks, not exact targets):
+        runtime.wasm          a few hundred KB to a few MB
+        runtime.js            a few hundred KB
+        guest_manifest.json   kilobytes
+        guest_part_0.wasm     up to ~994 MiB by design (V8 1 GiB module cap)
+        guest_part_1.wasm     ~100-200 MiB on the usual two-part split
+
+      Hard checks (these are exact, unlike the size ranges):
+
+        # 1. runtime.wasm is really a Wasm binary (first 4 bytes 00 61 73 6d)
+        $b = ([IO.File]::ReadAllBytes("$PWD\web\dist\runtime.wasm"))[0..3]
+        ($b | ForEach-Object { $_.ToString("x2") }) -join " "     # expect: 00 61 73 6d
+
+        # 2. guest_manifest.json parses and lists modules
+        python -c "import json;m=json.load(open(r'web/dist/guest_manifest.json'));print(list(m)[:10])"
+
+        # 3. every module named in the manifest exists on disk
+        python -c "import json,os;m=json.load(open(r'web/dist/guest_manifest.json'));print(sorted(os.listdir('web/dist')))"
+
+ 3.4  (README command 3, plus its prerequisite) Rebuild the std shader pack
+      with the CURRENT translator.
+
+      The black-geometry fixes (#2215, #2217) live in the WGSL translator, so a
+      pack built by an older commit still has the bug. You need a pipeline dump
+      to translate, and the dump comes from a native boot:
+
+      3.4.1  Build + boot natively once and dump the pipelines.
+             This is the slowest step: it configures CMake with the Visual
+             Studio generator, downloads a pinned prebuilt Dawn (about a GB) and
+             compiles the native harness. Needs ~20 GB free.
+
+        python tools\run_native_boot.py --preset long --dump-pipelines "D:\pg6\dump"
+
+             It reads $env:PLAYGTA6_EXE and GTA6_GAME_DIR; if needed:
+
+        python tools\run_native_boot.py --preset long --exe "D:\pg6\game\game.exe" --game-dir "D:\pg6\game" --dump-pipelines "D:\pg6\dump"
+
+             Wait for it to finish (or Ctrl+C once you are in the 3D scene and
+             the dump folder is filling up). Then check:
+
+        Get-ChildItem D:\pg6\dump | Measure-Object -Property Length -Sum
+
+             You want many files and a total in the hundreds of MB or more. An
+             empty dump means the boot never compiled pipelines -- do not
+             continue, the pack would be empty.
+
+      3.4.2  Translate the dump into a fresh WGPK pack (README command 3):
+
+        .\tools\build_shader_pack.ps1 -Dump D:\pg6\dump
+
+             To union it with an older pack (so stages missing from the dump are
+             kept, while every stage the dump has is rebuilt by the new
+             translator):
+
+        .\tools\build_shader_pack.ps1 -Dump D:\pg6\dump -MergeWith "D:\pg6\old\merged.wgsl.pack"
+
+             Add -OutDir "D:\pg6\packs\p1" to choose the destination;
+             otherwise it writes to work\shader-packs\<commit>\ and never
+             overwrites an existing directory.
+
+      Produces:
+        work\shader-packs\<commit>\parts\std.wgsl.pack
+        work\shader-packs\<commit>\parts\std.wgsl.pack.reflect.json
+        work\shader-packs\<commit>\merged.wgsl.pack   (only with -MergeWith)
+
+      Verify:
+
+        Get-ChildItem work\shader-packs -Recurse -Filter *.wgsl.pack |
+          Select-Object FullName, Length
+
+      Approximate sizes: the pack holds tens of thousands of stages, so expect
+      hundreds of MB up to roughly 1-2 GB; a pack of a few MB means the dump
+      was nearly empty. Hard checks:
+
+        # WGPK magic in the first bytes
+        $p = (Get-ChildItem work\shader-packs -Recurse -Filter merged.wgsl.pack | Select-Object -First 1).FullName
+        if (-not $p) { $p = (Get-ChildItem work\shader-packs -Recurse -Filter std.wgsl.pack | Select-Object -First 1).FullName }
+        $p
+        $head = ([IO.File]::ReadAllBytes($p))[0..3]
+        -join ($head | ForEach-Object { [char]$_ })          # expect: WGPK
+
+        # the reflection sidecar parses
+        python -c "import json,glob;p=glob.glob('work/shader-packs/**/*.reflect.json',recursive=True)[0];d=json.load(open(p));print(p,len(d))"
+
+      3.4.3  Tell the tools to use it for this window (and optionally for good):
+
+        $env:PLAYGTA6_NATIVE_SHADER_PACK = "D:\pg6\playGreg6web\work\shader-packs\<commit>\merged.wgsl.pack"
+        $env:PLAYGTA6_SHADER_PACK        = $env:PLAYGTA6_NATIVE_SHADER_PACK
+
+        # permanent (new windows):
+        [Environment]::SetEnvironmentVariable("PLAYGTA6_NATIVE_SHADER_PACK", $env:PLAYGTA6_NATIVE_SHADER_PACK, "User")
+
+      Why two variables: the browser build reads PLAYGTA6_SHADER_PACK (the v1
+      subset it stages) and PLAYGTA6_NATIVE_SHADER_PACK (the full v2 std pack it
+      can stream with HTTP Range). play_local.ps1 -Prebuilt prefers the v2 pack
+      and opens the page with ?streamShaders=1.
+
+ 3.5  (README command 4) Build-if-stale, serve and play.
+
+        .\tools\play_local.ps1
+
+      Useful variants:
+
+        .\tools\play_local.ps1 -Exe "D:\pg6\game\game.exe" -GameDir "D:\pg6\game" -Port 8141
+        .\tools\play_local.ps1 -StreamShaders -StreamPack $env:PLAYGTA6_NATIVE_SHADER_PACK
+        .\tools\play_local.ps1 -NoBuild        # fail instead of rebuilding anything stale
+        .\tools\play_local.ps1 -TrustBuild     # reuse whatever is in web\dist
+        .\tools\play_local.ps1 -DryRun         # print the exact command, build nothing
+        .\tools\update_prebuilt.ps1 -Web       # build once into %LOCALAPPDATA%\playgta6\prebuilt-web
+        .\tools\play_local.ps1 -Prebuilt       # then start in seconds, never compiling
+
+      It starts a COOP/COEP server (SharedArrayBuffer needs those headers) and
+      opens a headed Chrome with its own profile. Close the window or press
+      Ctrl+C to stop; the server stops with the script.
+
+--------------------------------------------------------------------------------
+ SECTION 4. RUN IT IN CHROME / EDGE, AND GET THE BEST FPS THIS BUILD CAN GIVE
+--------------------------------------------------------------------------------
+
+ 4.1  Force the browser onto the discrete GPU (Windows 11).
+      Settings > System > Display > Graphics > under "Add an app",
+      "Browse" > C:\Program Files\Google\Chrome\Application\chrome.exe >
+      "Add" > click Chrome > "Options" > "High performance" > Save.
+      Repeat for msedge.exe if you use Edge.
+      On a laptop: plug in the charger and set Power mode to "Best performance"
+      (Settings > System > Power & battery).
+      Verify inside the browser: open  chrome://gpu  and confirm
+        "WebGPU: Hardware accelerated"
+      and that the "GL_RENDERER" line names your discrete GPU, not "Microsoft
+      Basic Render Driver". If WebGPU says "Disabled" or "Software only", see
+      5.4.
+
+ 4.2  Local run (recommended while developing).
+
+        cd D:\pg6\playGreg6web
+        .\tools\play_local.ps1
+
+      or serve by hand in one window and open the URL yourself:
+
+        python server\serve_local.py --port 8000
+
+      then open  http://127.0.0.1:8000  in Chrome.
+      server\serve_local.py serves web\ at /, local-data\ at /data\,
+      local-data\shaders\ at /shaders\, D:\pg6\game at /game\, and answers
+      HTTP 206 Range requests. Never open index.html as a file:// URL -- without
+      COOP/COEP the SharedArrayBuffer is unavailable and the loader stops.
+
+ 4.3  Deployed pages (no local build folder needed).
+
+      1. Open https://mccraekaiser48-cell.github.io/playGreg6web/
+      2. Click "Load local files..." (top panel, next to the readiness rows).
+      3. Select, in one go (multi-select with Ctrl):
+           guest_manifest.json
+           runtime.wasm
+           runtime.js
+           guest_part_0.wasm, guest_part_1.wasm, ...   (all parts)
+           bootset.json
+           your std pack:  merged.wgsl.pack (or std.wgsl.pack)
+           its sidecar:    merged.wgsl.pack.reflect.json
+         Accepted extensions are .json .wasm .js .mjs .bin .pgpack .pack.
+         Files are stored by bare filename in this browser's OPFS
+         (.playgta6-local) and served back at the ./dist/ URLs by the
+         coi-serviceworker. Nothing is uploaded; clearing site data removes them.
+      4. Reload the page. The readiness panel should show the runtime and shader
+         rows green instead of "Missing local".
+      The picker is a normal OS file dialog, so you can point it at
+      D:\pg6\playGreg6web\web\dist\ and D:\pg6\playGreg6web\local-data\.
+
+ 4.4  What "maximum FPS" means here.
+      * Menus run fast; the in-world scene does not. docs\STATUS.md records
+        about 1 fps once the intro starts (roughly 1 s per frame, dominated by
+        the guest submitting threads waiting on the live executor and on
+        storage-relocation locks). No browser setting fixes that; it is a
+        runtime/work-distribution problem.
+      * Things that genuinely help: discrete GPU (4.1), closing other GPU-heavy
+        apps and tabs, running at 1080p/1440p instead of 4K, and letting the
+        first minutes pass -- the first frames pay for shader compilation and
+        pipeline creation.
+      * -LowRam is auto-enabled on machines with 20 GB RAM or less; it is
+        lossless but caps the pthread pool at 4. On a 32 GB+ machine decide
+        explicitly (-LowRam / -NoLowRam).
+      * Leave the devtools Performance panel closed unless you are profiling;
+        recording a 1 fps scene in devtools costs real frames.
+
+--------------------------------------------------------------------------------
+ SECTION 5. READING THE GPU STALL WATCHDOG, AND DIAGNOSING THE HANG
+--------------------------------------------------------------------------------
+
+ 5.1  What the watchdog is.
+      web\workers\gpu_submit_watchdog.js is the browser twin of the native
+      GpuStallWatch. Every compute and present submit arms it with attribution
+      (label, pass id, frame, dispatch/draw counts) and settles it when
+      queue.onSubmittedWorkDone() resolves. Defaults:
+        threshold          8000 ms   (8 s; fires before the title's own 30 s
+                                      main-loop watchdog)
+        min report interval 30000 ms  (a hung pass that runs every frame does
+                                      not flood the console)
+      A slow integrated GPU compiling pipelines therefore does not get called a
+      hang unless it really goes 8 s without finishing a submit.
+
+ 5.2  Where the messages appear.
+      Chrome DevTools > Console, then in the console's context dropdown
+      (top-left of the console, usually "top") pick the wgpu_worker.js worker.
+      The page's own log panel (the scrolling log under the HUD) shows the
+      forwarded copy.
+      The exact line is:
+
+        [wgpu_worker] GPU submission stall: <label> unresolved for <N> ms (pass <id>) dispatches=<n> draws=<n> frame=<n>
+
+      For the known in-world hang it reads approximately:
+
+        [wgpu_worker] GPU submission stall: compute unresolved for 8000 ms (pass 0x56d744a4394aeb41) dispatches=... frame=...
+
+      The same event is also recorded as a "GpuSubmitStall" entry in the
+      worker's operation-validation log, which is what ends up in run reports.
+
+ 5.3  Tuning it while bisecting.
+      The worker accepts options in web\workers\wgpu_worker.js:
+        gpuSubmitStallMs              threshold in ms; 0 disables the watchdog
+        gpuSubmitStallReportIntervalMs  rate limit in ms
+        gpuSubmitStallRecovery        a function(meta, stalledMs) called after
+                                      the report; without it the policy is
+                                      "report only", never tear down a device
+      Examples: 4000 for a snappier signal while reproducing the hang, 0 to get
+      an uncluttered baseline run.
+
+ 5.4  WebGPU adapter problems.
+      * chrome://gpu must say "WebGPU: Hardware accelerated". If it says
+        "Disabled", update the GPU driver from the laptop/GPU vendor, then
+        restart the browser fully (Chrome > menu > Exit).
+      * "Graphics acceleration" must be ON:
+        chrome://settings/system > "Use graphics acceleration when available".
+      * Blocklisted driver: launch Chrome once with
+          chrome.exe --enable-unsafe-webgpu --ignore-gpu-blocklist
+        Only as a diagnostic. If the page then runs, the driver is blocklisted
+        and the real fix is a driver update.
+      * Chrome refuses WebGPU on a remote desktop session or a software adapter;
+        run locally on the physical GPU.
+
+ 5.5  Is it the hang, or just slow?
+      * A stall line followed by the scene continuing = slow submit, not a hang.
+        Note the pass id and the frame number; a pass that recurs every frame is
+        the normal cost, one that appears once and never settles is the hang.
+      * The window stops advancing and the stall line repeats at most every 30 s
+        = the reported compute-pass hang. docs\STATUS.md says this is translator
+        side and points at the crash/hang procedure in docs\WHEN_IT_CRASHES.md.
+      * For a real report, keep the run directory and send it with the boot
+        report, as docs\WHEN_IT_CRASHES.md describes. Reports contain hashes,
+        addresses and counts only -- never game bytes.
+
+ 5.6  Other useful diagnostics.
+        python tools\preflight.py                     # toolchains, .env, web\dist, bootset, packs
+        python tools\boot_summary.py <run dir>        # short human summary of a run
+        python tools\boot_summary.py A B --compare    # compare two runs side by side
+        python tools\gpu_time_top.py <report.json>    # most expensive GPU pipelines
+        python tools\fault_report.py <report.json>    # rip, lifted function, call stack
+        python tools\disk_report.py                   # what is using disk (read only)
+        python tools\check_import_coverage.py         # import/shim coverage
+
+--------------------------------------------------------------------------------
+ SECTION 6. COMMON WINDOWS PROBLEMS AND THEIR FIXES
+--------------------------------------------------------------------------------
+
+ 6.1  "cannot be loaded because running scripts is disabled on this system"
+      (PowerShell execution policy)
+
+        Set-ExecutionPolicy -Scope CurrentUser -ExecutionPolicy RemoteSigned
+
+      If the .ps1 files were downloaded as a zip:
+
+        Get-ChildItem D:\pg6\playGreg6web\tools\*.ps1 | Unblock-File
+
+      Per-window alternative that changes no setting:
+
+        powershell -ExecutionPolicy Bypass -File .\tools\play_local.ps1
+
+ 6.2  "emsdk not found" / "emcc not found" / wrong Emscripten version
+
+        cd D:\pg6\playGreg6web
+        .\work\emsdk\emsdk_env.bat          # sets PATH for THIS window only
+        emcc --version
+        python tools\emsdk_locator.py       # which install the repo picked
+
+      Checklist: the install must be at  work\emsdk\upstream\emscripten  (with
+      emcc inside), or EMSDK must point at  work\emsdk , or emcc must be on PATH.
+      The locator prefers version 7.0.1 and prints "(wanted 7.0.1)" when it uses
+      a different one. If you cloned emsdk somewhere else, move or re-clone it
+      under work\ -- that is the path every script searches.
+      Windows-specific emsdk hiccup: "emsdk_env.bat" from a path containing
+      spaces can fail; keep the checkout at D:\pg6\playGreg6web.
+
+ 6.3  MSVC / Windows headers missing while building native or Rust code
+      Symptoms: "link.exe not found", "cannot open include file:
+      'corecrt.h'", "error: linker `link.exe` not found", CMake says
+      "No CMAKE_CXX_COMPILER could be found".
+
+        winget install --id Microsoft.VisualStudio.2022.BuildTools -e --override "--quiet --wait --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended"
+
+      Then confirm the MSVC toolset exists:
+
+        Get-ChildItem "C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Tools\MSVC"
+
+      Rust must target MSVC (the default from winget's rustup):
+
+        rustup default stable-x86_64-pc-windows-msvc
+        rustup show
+
+      CMake's Visual Studio generator finds the toolset without vcvars, so you
+      do NOT need to run vcvarsall.bat. If you installed only the MinGW rust
+      toolchain, switch to the MSVC one as above.
+      Also install the Windows SDK if the installer skipped it (the VCTools
+      workload's --includeRecommended normally brings it):
+
+        winget install --id Microsoft.WindowsSDK.10.0.26100 -e
+
+ 6.4  CMake or Ninja not found
+      Open a NEW PowerShell window after winget. Check:
+
+        where.exe cmake
+        where.exe ninja
+
+      The native build also looks in C:\Program Files\CMake\bin. If you
+      installed CMake elsewhere, add it:
+
+        $env:PATH = "C:\Program Files\CMake\bin;$env:PATH"
+
+ 6.5  WebGPU / adapter failures in the browser
+      * "navigator.gpu is undefined": you are on a browser older than Chrome 113
+        or hardware acceleration is off (see 5.4).
+      * "No suitable GPU adapter found" / requestAdapter() returns null: driver
+        blocklist, remote desktop session, or a VM. Update the driver, run on the
+        physical machine, and check chrome://gpu.
+      * "SharedArrayBuffer is not defined" or the loader stops immediately: you
+        opened the page without COOP/COEP. Use .\tools\play_local.ps1 or
+        python server\serve_local.py; file:// will never work.
+      * "Failed to create WebGPU device": too many tabs holding a device, or a
+        previous tab crashed the GPU process. Close other tabs, reload.
+      * Device lost mid-run: the runtime has recovery paths, but a physically
+        unstable overclock will keep losing the device. Reset the GPU to stock.
+
+ 6.6  Build fails with "runtime.wasm not found" but the stages "succeeded"
+      Check that Emscripten was visible to the stage that builds the runtime
+      lib (6.2), then force a clean rebuild of just the browser stages:
+
+        python tools\run_browser_boot.py --build-only --rebuild
+
+      and read the first error, not the last: a failed emcmake leaves everything
+      after it complaining about missing files.
+
+ 6.7  "Pass -Exe and -GameDir" (play_local.ps1 / play_native.ps1)
+      The variables are not visible in that window:
+
+        $env:PLAYGTA6_EXE = "D:\pg6\game\game.exe"
+        python tools\local_env.py --set-game "D:\pg6\game"
+
+      or pass -Exe and -GameDir on the command line.
+
+ 6.8  "run directory ... already exists"
+      A previous run used that name. Drop -Name and a unique
+      play-local-YYYYMMDD-HHMMSS name is generated, or pick another -Name.
+
+ 6.9  Out of disk space
+        python tools\disk_report.py        # read-only: what pg6* dirs and work\ use
+        python tools\trim_caches.py        # dry run: what could be trimmed
+        python tools\trim_caches.py --apply
+
+      Builders also auto-trim when free space drops below
+      PLAYGTA6_MIN_FREE_GB (default 20 GB).
+
+ 6.10 cargo is extremely slow or the Dawn download stalls
+      * The native executor fetches a pinned prebuilt Dawn at CMake configure
+        time (about a GB). A corporate proxy/VPN can break it; retry on a normal
+        connection.
+      * The first Rust build compiles naga and the workspace from scratch. Later
+        builds are incremental. Do not delete target\ to "fix" slowness.
+      * Keep antivirus real-time scanning out of D:\pg6 if builds crawl.
+
+--------------------------------------------------------------------------------
+ SECTION 7. ONE-PAGE CHEAT SHEET
+--------------------------------------------------------------------------------
+
+  # one time
+  winget install --id Git.Git -e
+  winget install --id Python.Python.3.12 -e
+  winget install --id OpenJS.NodeJS.LTS -e
+  winget install --id Rustlang.Rustup -e
+  winget install --id Kitware.CMake -e
+  winget install --id Ninja-build.Ninja -e
+  winget install --id Google.Chrome -e
+  winget install --id Microsoft.VisualStudio.2022.BuildTools -e --override "--quiet --wait --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended"
+  Set-ExecutionPolicy -Scope CurrentUser -ExecutionPolicy RemoteSigned
+
+  mkdir D:\pg6; cd D:\pg6
+  git clone https://github.com/mccraekaiser48-cell/playGreg6web.git
+  cd playGreg6web
+  git clone https://github.com/emscripten-core/emsdk.git work\emsdk
+  cd work\emsdk; .\emsdk.bat install 7.0.1; .\emsdk.bat activate 7.0.1; cd ..\..
+
+  # every new PowerShell window
+  cd D:\pg6\playGreg6web
+  $env:PLAYGTA6_EXE = "D:\pg6\game\game.exe"
+  .\work\emsdk\emsdk_env.bat
+
+  # build (the four README commands + two prerequisites)
+  python tools\local_env.py --set-game "D:\pg6\game"
+  python tools\prepare_local.py --step bootset
+  python tools\run_browser_boot.py --build-only
+  python tools\run_native_boot.py --preset long --dump-pipelines "D:\pg6\dump"
+  .\tools\build_shader_pack.ps1 -Dump D:\pg6\dump
+  .\tools\play_local.ps1
+
+  # checks
+  python tools\local_env.py --check
+  python tools\preflight.py
+  Get-ChildItem web\dist | Select-Object Name, Length
+  git check-ignore -v local-data\bootset.json web\dist\runtime.wasm .env work
+
+--------------------------------------------------------------------------------
+ SECTION 8. WHAT NOT TO DO
+--------------------------------------------------------------------------------
+ * Do not commit local-data\, web\dist\, work\, .env, *.wgsl.pack, *.rpf, *.wasm.
+   .gitignore already covers them; verify with git status --short.
+ * Do not put your game copy inside the repository "for convenience" -- the
+   ignore rules protect the build outputs, not a stray folder you invent.
+ * Do not replace the static Wasm64 recompiler or the WebGPU renderer with an
+   interpreter or a desktop binary; that is a different project and it does not
+   run on a phone browser.
+ * Do not host this for people who do not own the game.
+ * Do not trust an old shader pack for the black-scene fixes: rebuild it with
+   step 3.4 on the current commit.
+
+================================================================================
+ End of guide. If a step's output does not match what is written here, stop and
+ read the actual error -- every build script in this repo prints a concrete
+ reason and a suggested fix instead of failing silently.
+================================================================================
