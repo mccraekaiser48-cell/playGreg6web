@@ -653,6 +653,120 @@
     }
 
     /**
+     * Lazily create the processor's GPU submission watchdog (browser twin of the native
+     * GpuStallWatch). Returns null when the optional `gpu_submit_watchdog.js` module is not
+     * loaded or the watchdog is switched off, so the submit path never depends on it.
+     *
+     * @param {object} processor
+     * @returns {object | null}
+     */
+    gpuSubmitWatchdogFor(processor) {
+      if (processor._gpuSubmitWatchdog !== undefined) {
+        return processor._gpuSubmitWatchdog;
+      }
+      let factory = null;
+      try {
+        const api =
+          typeof globalThis !== 'undefined' ? globalThis.PlayGta6GpuSubmitWatchdog : null;
+        if (api && typeof api.createGpuSubmitWatchdog === 'function') {
+          factory = api.createGpuSubmitWatchdog;
+        }
+      } catch (_) {
+        factory = null;
+      }
+      if (!factory) {
+        processor._gpuSubmitWatchdog = null;
+        return null;
+      }
+      const options =
+        processor._options && typeof processor._options === 'object' ? processor._options : null;
+      let watchdog = null;
+      try {
+        watchdog = factory({
+          thresholdMs: options ? options.gpuSubmitStallMs : undefined,
+          minReportIntervalMs: options ? options.gpuSubmitStallReportIntervalMs : undefined,
+          onStall: (meta, stalledMs) => {
+            processor._onGpuSubmitStall(meta, stalledMs);
+          },
+        });
+      } catch (_) {
+        watchdog = null;
+      }
+      processor._gpuSubmitWatchdog = watchdog;
+      return watchdog;
+    }
+
+    /**
+     * Arm the submission watchdog for a command buffer that was just submitted. `queue.submit()`
+     * returns immediately, so without this an unresolved GPU submission (a hung compute pass) is
+     * invisible: the worker keeps encoding frames and nothing points at the pass that never
+     * finished. The oldest unresolved submit stays armed; later submits do not displace it.
+     *
+     * @param {object} processor
+     * @param {{ label?: string, passId?: number | null, shaderHash?: string | null,
+     *           frame?: number, draws?: number, dispatches?: number }} meta
+     */
+    armGpuSubmitWatchdog(processor, meta) {
+      const watchdog = this.gpuSubmitWatchdogFor(processor);
+      if (!watchdog || !watchdog.enabled) {
+        return;
+      }
+      try {
+        if (typeof globalThis.PlayGta6GpuSubmitWatchdog.attachToQueue === 'function') {
+          globalThis.PlayGta6GpuSubmitWatchdog.attachToQueue(
+            watchdog,
+            processor.device ? processor.device.queue : null,
+            meta
+          );
+          return;
+        }
+        watchdog.arm(meta);
+      } catch (_) {
+        // Observing a submit must never break submission.
+      }
+    }
+
+    /**
+     * Report one unresolved GPU submission: sanitized attribution of the pass that hung, counted
+     * once per report interval by the watchdog. Recovery stays opt-in through the processor's
+     * `_handleGpuSubmitStall` hook so a slow integrated GPU is never torn down by a warning.
+     *
+     * @param {object} processor
+     * @param {object | null} meta
+     * @param {number} stalledMs
+     */
+    gpuSubmitStall(processor, meta, stalledMs) {
+      processor._gpuSubmitStallCount = (processor._gpuSubmitStallCount || 0) + 1;
+      const label = meta && meta.label ? String(meta.label) : 'submit';
+      const passId = meta && meta.passId !== undefined && meta.passId !== null ? meta.passId : null;
+      const detail =
+        `${label} unresolved for ${Math.round(stalledMs)} ms` +
+        (passId === null ? '' : ` (pass ${passId})`) +
+        (meta && meta.dispatches ? ` dispatches=${meta.dispatches}` : '') +
+        (meta && meta.draws ? ` draws=${meta.draws}` : '') +
+        (meta && meta.frame !== undefined ? ` frame=${meta.frame}` : '');
+      try {
+        processor._recordOpValidationError('GpuSubmitStall', detail);
+      } catch (_) {
+        // Telemetry must not throw from the watchdog timer.
+      }
+      if (!processor._destroyed && typeof processor._logDiagnostic === 'function') {
+        try {
+          processor._logDiagnostic('warn', `[wgpu_worker] GPU submission stall: ${detail}`);
+        } catch (_) {
+          // Logging is best-effort.
+        }
+      }
+      if (typeof processor._handleGpuSubmitStall === 'function') {
+        try {
+          processor._handleGpuSubmitStall(meta, stalledMs);
+        } catch (_) {
+          // Recovery is the caller's business; never escape the timer.
+        }
+      }
+    }
+
+    /**
      * Record a failed/rejected `onSubmittedWorkDone()` fence once per processor lifetime as a
      * sanitized validation event; subsequent failures only bump the counter.
      *
@@ -2114,6 +2228,9 @@
         try {
           processor.device.queue.submit([commandBuffer]);
           submitted = true;
+          if (typeof processor._armGpuSubmitWatchdog === 'function') {
+            processor._armGpuSubmitWatchdog({ label: 'present', frame: processor.frameCount });
+          }
         } catch (err) {
           processor._notePresentSubmitFailure(err);
         }
@@ -2796,6 +2913,14 @@
           if (cb && processor.device.queue && typeof processor.device.queue.submit === 'function') {
             const submitStartMs = processor._gpuStallWarnMs > 0 ? processor._getNowMs() : 0;
             processor.device.queue.submit([cb]);
+            if (typeof processor._armGpuSubmitWatchdog === 'function') {
+              processor._armGpuSubmitWatchdog({
+                label: 'compute',
+                passId: activeComputePipelineId,
+                frame: processor.frameCount,
+                dispatches: processor._computeDispatchCount,
+              });
+            }
             if (processor._gpuStallWarnMs > 0) {
               processor._maybeWarnGpuStall('queue.submit', submitStartMs, null, 0, processor._computeDispatchCount);
             }

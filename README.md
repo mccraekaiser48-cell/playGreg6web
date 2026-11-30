@@ -27,3 +27,16 @@ flowchart LR
 2. **OS Shims (`runtime/`):** Reimplement required Xbox Series / Win32 APIs (`xgameruntime`, `XTaskQueue`, threading/TLS, virtual memory, file I/O, GameInput) backed by browser APIs.
 3. **GPU (`d3d12_xs` → WebGPU + WGSL):** Lower RDNA2 (`gfx1013`) shaders (`--mesh-compute`, `--wave64-emulate`) → SPIR-V → **WGSL** (`naga`/`tint`), and map `d3d12_xs` command lists to WebGPU inside `wgpu_worker.js` (`OffscreenCanvas`).
 4. **Streaming I/O (`io_worker.js`):** Serve local `.rpf` archives on demand via HTTP `206 Partial Content` range requests + `bootset.json` prefetch + OPFS/IndexedDB caching.
+
+## Build `web/dist` from your own copy (developer machine)
+
+Run these from the repository root in PowerShell, on a PC with the game files, Emscripten (`emcc`), Rust and Node:
+
+```powershell
+python tools\local_env.py --set-game "D:\game\package"           # stores the folder in gitignored .env
+python tools\run_browser_boot.py --build-only                     # lift -> runtime lib -> runtime.wasm + guest_manifest.json in web/dist
+.\tools\build_shader_pack.ps1 -Dump D:\pg6\dump                   # fresh *.wgsl.pack (+ .reflect.json); work/, never committed
+.\tools\play_local.ps1                                            # COOP/COEP server + Chrome, HTTP Range over data/bootset.json
+```
+
+`web/dist/` (runtime, guest modules, manifest, packs) and `local-data/` are gitignored, so a GitHub Pages deployment ships code only. On the deployed page the loader asks for those four artifacts through **Load local files…**, which stores them in OPFS for the service worker to serve back. Full options: [docs/PLAY_LOCALLY.md](docs/PLAY_LOCALLY.md#play-the-browser-build-locally).

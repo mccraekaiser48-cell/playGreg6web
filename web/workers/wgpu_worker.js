@@ -505,6 +505,16 @@ function resolveMemoryPressureApi(injectedApi) {
   );
 }
 
+function resolveGpuSubmitWatchdogApi(injectedApi) {
+  return resolveWorkerModuleApi(
+    injectedApi,
+    'PlayGta6GpuSubmitWatchdog',
+    'GpuSubmitWatchdog',
+    'createGpuSubmitWatchdog',
+    './gpu_submit_watchdog.js'
+  );
+}
+
 function resolveReplayShadowsApi(injectedApi) {
   return resolveWorkerModuleApi(
     injectedApi,
@@ -2267,8 +2277,17 @@ class WgpuCommandProcessor {
       }
     }
 
-    // 7b. Lossless MemoryPressureController (Wave-10 Track 1 / Issue #2293, refs #1077)
-    this._ownsMemoryPressure = false;
+    // 7a. GPU submission stall watchdog (browser twin of the native GpuStallWatch): a submit
+    // whose GPU work never completes is attributed to its pass instead of freezing the page with
+    // no diagnostic. Opt out with `options.gpuSubmitStallMs = 0`.
+    this._options = options && typeof options === 'object' ? options : null;
+    this._gpuSubmitWatchdog = undefined;
+    this._gpuSubmitStallCount = 0;
+    if (!this._options || this._options.gpuSubmitStallMs !== 0) {
+      resolveGpuSubmitWatchdogApi(this._options ? this._options.gpuSubmitWatchdogApi : undefined);
+    }
+
+    // 7b. Lossless MemoryPressureController (Wave-10 Track 1 / Issue #2293, refs #1077)    this._ownsMemoryPressure = false;
     this.memoryPressure = null;
     const injectedMemoryPressure =
       options.memoryPressure && typeof options.memoryPressure === 'object'
@@ -3561,6 +3580,33 @@ class WgpuCommandProcessor {
 
   _getWorkDoneFence() {
     return this._passDispatch.getWorkDoneFence(this);
+  }
+
+  /**
+   * Arm the GPU submission stall watchdog with the attribution of the submit that just returned.
+   * No-op when `gpu_submit_watchdog.js` is unavailable or `options.gpuSubmitStallMs` is 0.
+   *
+   * @param {object} meta
+   */
+  _armGpuSubmitWatchdog(meta) {
+    return this._passDispatch.armGpuSubmitWatchdog(this, meta);
+  }
+
+  _onGpuSubmitStall(meta, stalledMs) {
+    return this._passDispatch.gpuSubmitStall(this, meta, stalledMs);
+  }
+
+  _handleGpuSubmitStall(meta, stalledMs) {
+    // Default policy: report only. A host that wants recovery sets its own handler (the native
+    // executor's TDR path) after construction, or passes `options.gpuSubmitStallRecovery`.
+    const recovery =
+      this._options && typeof this._options.gpuSubmitStallRecovery === 'function'
+        ? this._options.gpuSubmitStallRecovery
+        : null;
+    if (recovery) {
+      return recovery.call(this, meta, stalledMs);
+    }
+    return undefined;
   }
 
   _noteWorkDoneFenceFailure(err) {
@@ -9613,6 +9659,7 @@ const exportedApi = {
   resolveGpuRingBuffer,
   resolveGpuDetilerApi,
   resolveMemoryPressureApi,
+  resolveGpuSubmitWatchdogApi,
   resolveReplayShadowsApi,
   resolveWgpuStagingPoolApi,
   resolveWgpuPresentSurfaceApi,
