@@ -13,6 +13,16 @@ import { PerfMonitor } from '../telemetry/perf_monitor.js';
 // Side-effect imports register globalThis.PlayGta6* exports in both Browser ESM and Node.js ESM.
 import '../workers/gpu_ring.js';
 import '../workers/wgpu_swapchain.js';
+// wgpu_worker.js is authored as a classic worker script: it finds its sibling modules through
+// globalThis / importScripts / require. Inside an ES module neither importScripts nor require
+// exists, so the siblings must be evaluated first (they publish themselves on globalThis) or the
+// destructured bindings are undefined and the import throws during module evaluation.
+import '../workers/wgpu_staging_pool.js';
+import '../workers/wgpu_present_surface.js';
+import '../workers/wgpu_fallback_shaders.js';
+import '../workers/wgpu_device_recovery.js';
+import '../workers/wgpu_resource_ops.js';
+import '../workers/wgpu_pass_dispatch.js';
 import '../workers/wgpu_worker.js';
 import '../workers/gpu_recorder.js';
 

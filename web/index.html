@@ -6,6 +6,26 @@
   <title>playgta6web</title>
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg%20xmlns=%27http://www.w3.org/2000/svg%27%20viewBox=%270%200%2032%2032%27%3E%3Crect%20width=%2732%27%20height=%2732%27%20rx=%278%27%20fill=%27%23111112%27/%3E%3Cpath%20d=%27M8%209l5.5%2014L19%209%27%20fill=%27none%27%20stroke=%27%23dfe2e5%27%20stroke-width=%272.75%27%20stroke-linecap=%27round%27%20stroke-linejoin=%27round%27/%3E%3Cpolygon%20points=%2721.5,9.5%2026.5,16%2021.5,22.5%27%20fill=%27%236d9cfe%27/%3E%3C/svg%3E" />
   <link rel="stylesheet" href="./ui/overlay.css" />
+  <!-- Registers the cross-origin-isolation service worker (COOP/COEP) before any
+       module script runs, so SharedArrayBuffer works on static hosting. -->
+  <script src="./coi-serviceworker.js"></script>
+  <!-- Collect startup errors before the HUD exists so they are never lost, and
+       surface them in the HUD log once it is ready. -->
+  <script>
+    window.__playgta6StartupErrors = [];
+    window.addEventListener('error', function (ev) {
+      try {
+        window.__playgta6StartupErrors.push(
+          String(ev.message || 'script error') + (ev.filename ? ' @ ' + ev.filename + ':' + ev.lineno : ''),
+        );
+      } catch (_) {}
+    });
+    window.addEventListener('unhandledrejection', function (ev) {
+      try {
+        window.__playgta6StartupErrors.push('unhandled rejection: ' + String(ev.reason && ev.reason.message ? ev.reason.message : ev.reason));
+      } catch (_) {}
+    });
+  </script>
   <style>
     html,
     body {
@@ -218,6 +238,14 @@
                 <span id="srv-shaders" class="kv-value" data-state="warn">--</span>
               </div>
             </div>
+            <div class="kv-row" style="margin-top: 8px; gap: 8px; flex-wrap: wrap;">
+              <button id="btn-load-local-assets" class="astryx-button" data-variant="secondary" data-size="xs" type="button">Load local files…</button>
+              <button id="btn-clear-local-assets" class="astryx-button" data-variant="ghost" data-size="xs" type="button">Clear local files</button>
+            </div>
+            <p id="srv-local-assets" style="margin: 6px 0 0; font-size: 11px; line-height: 1.4; opacity: 0.75;">
+              Static hosting has no game files. Pick <code>guest_manifest.json</code> and your <code>.wasm</code> files;
+              they stay in this browser only (OPFS) and are served back at <code>./dist/</code> URLs.
+            </p>
           </section>
 
           <section class="diag-group" aria-label="Runtime telemetry">
@@ -293,6 +321,13 @@
   <script type="module">
     import { bootstrapPlayGta6App } from './app_bootstrap.js';
     import { HudController } from './ui/hud_controller.js';
+    import {
+      clearLocalAssets,
+      listLocalAssets,
+      opfsSupported,
+      pickLocalFiles,
+      saveLocalAssets,
+    } from './storage/local_asset_store.js';
 
     const canvas = document.getElementById('viewport');
     const splashOverlayRoot = document.getElementById('splash-overlay-root');
@@ -307,6 +342,9 @@
     const pillFpsEl = document.getElementById('hud-pill-fps');
     const toggleBtn = document.getElementById('hud-toggle');
     const refreshStatusBtn = document.getElementById('hud-refresh-status');
+    const loadLocalAssetsBtn = document.getElementById('btn-load-local-assets');
+    const clearLocalAssetsBtn = document.getElementById('btn-clear-local-assets');
+    const localAssetsStatusEl = document.getElementById('srv-local-assets');
     const clearLogBtn = document.getElementById('hud-clear-log');
     const logEl = document.getElementById('hud-log');
     const logCountEl = document.getElementById('hud-log-count');
@@ -1175,33 +1213,182 @@
       toggleBtn.setAttribute('aria-expanded', next ? 'false' : 'true');
     }
 
-    async function refreshServerStatus() {
+    // Readiness probing.
+    // 1. A local server (server/serve_local.py) answers ./api/status with exact facts.
+    // 2. A static host (GitHub Pages) cannot, so each artifact URL is probed directly.
+    // Every probe has a hard timeout, so no row can stay on "Checking..." forever.
+    const SERVER_PROBE_TIMEOUT_MS = 4000;
+    const STATIC_PROBE_URLS = Object.freeze({
+      manifest: Object.freeze(['./dist/guest_manifest.json']),
+      bootset: Object.freeze(['./data/bootset.json']),
+      wasm: Object.freeze(['./dist/runtime.wasm', './dist/guest_part_0.wasm']),
+      shaderIndex: Object.freeze(['./data/shaders/index.json']),
+    });
+    const MISSING_LOCAL = 'Missing — local file required';
+
+    function formatByteCount(bytes) {
+      const n = Number(bytes);
+      if (!Number.isFinite(n) || n <= 0) return '';
+      const units = ['B', 'KB', 'MB', 'GB'];
+      let value = n;
+      let unit = 0;
+      while (value >= 1024 && unit < units.length - 1) {
+        value /= 1024;
+        unit += 1;
+      }
+      return `${value >= 10 || unit === 0 ? Math.round(value) : value.toFixed(1)} ${units[unit]}`;
+    }
+
+    async function probeFetch(url, init) {
+      const controller = typeof AbortController === 'function' ? new AbortController() : null;
+      const timer = controller
+        ? window.setTimeout(() => controller.abort(), SERVER_PROBE_TIMEOUT_MS)
+        : null;
+      const options = Object.assign({ cache: 'no-store' }, init || {});
+      if (controller) options.signal = controller.signal;
       try {
-        const res = await fetch('/api/status', { cache: 'no-store' });
-        if (!res.ok) {
-          throw new Error(`HTTP ${res.status}`);
+        return await fetch(url, options);
+      } finally {
+        if (timer !== null) window.clearTimeout(timer);
+      }
+    }
+
+    // First candidate that answers 2xx, or { url: null } when every candidate is absent.
+    async function probeFirstAvailable(urls, init) {
+      for (const url of urls) {
+        try {
+          const res = await probeFetch(url, init);
+          if (res && res.ok) return { url, res };
+        } catch {
+          // 404, network error, CORS block or timeout: fall through to the next candidate.
         }
-        const data = await res.json();
-        setValue(srvEls.manifest, data.hasManifest ? 'Ready' : 'Missing', data.hasManifest ? 'ok' : 'warn');
-        setValue(srvEls.bootset, data.hasBootset ? 'Ready' : 'Missing', data.hasBootset ? 'ok' : 'warn');
-        setValue(srvEls.wasm, data.hasWasmBinary ? 'Ready' : 'Not built', data.hasWasmBinary ? 'ok' : 'warn');
-        const packCount = Number.isFinite(data.shaderPackCount) ? data.shaderPackCount : 0;
-        setValue(
-          srvEls.shaders,
-          `${packCount} pack${packCount === 1 ? '' : 's'}`,
-          packCount > 0 ? 'ok' : 'warn'
-        );
-        if (data.sideModuleCount !== undefined || Array.isArray(data.sideModuleUrls)) {
-          updateSideModuleDisplay({
-            sideModuleCount: data.sideModuleCount,
-            sideModuleUrls: data.sideModuleUrls,
-          });
+      }
+      return { url: null, res: null };
+    }
+
+    async function refreshServerStatusFromEndpoint() {
+      let data = null;
+      try {
+        const res = await probeFetch(new URL('./api/status', document.baseURI).href);
+        const contentType = res.headers.get('content-type') || '';
+        if (res.ok && contentType.includes('json')) {
+          data = await res.json();
         }
       } catch {
-        setValue(srvEls.manifest, 'Offline', 'err');
-        setValue(srvEls.bootset, 'Offline', 'err');
-        setValue(srvEls.wasm, 'Offline', 'err');
-        setValue(srvEls.shaders, 'Offline', 'err');
+        data = null;
+      }
+      if (!data || typeof data !== 'object') return false;
+      setValue(srvEls.manifest, data.hasManifest ? 'Ready' : MISSING_LOCAL, data.hasManifest ? 'ok' : 'warn');
+      setValue(srvEls.bootset, data.hasBootset ? 'Ready' : MISSING_LOCAL, data.hasBootset ? 'ok' : 'warn');
+      setValue(
+        srvEls.wasm,
+        data.hasWasmBinary ? 'Ready' : 'Not built — local file required',
+        data.hasWasmBinary ? 'ok' : 'warn'
+      );
+      const packCount = Number.isFinite(data.shaderPackCount) ? data.shaderPackCount : 0;
+      setValue(
+        srvEls.shaders,
+        `${packCount} pack${packCount === 1 ? '' : 's'}`,
+        packCount > 0 ? 'ok' : 'warn'
+      );
+      if (data.sideModuleCount !== undefined || Array.isArray(data.sideModuleUrls)) {
+        updateSideModuleDisplay({
+          sideModuleCount: data.sideModuleCount,
+          sideModuleUrls: data.sideModuleUrls,
+        });
+      }
+      return true;
+    }
+
+    async function refreshServerStatusFromStaticHost() {
+      setValue(srvEls.manifest, 'Checking...', 'warn');
+      setValue(srvEls.bootset, 'Checking...', 'warn');
+      setValue(srvEls.wasm, 'Checking...', 'warn');
+      setValue(srvEls.shaders, 'Checking...', 'warn');
+
+      const [manifestProbe, wasmProbe, bootsetProbe] = await Promise.all([
+        probeFirstAvailable(STATIC_PROBE_URLS.manifest),
+        probeFirstAvailable(STATIC_PROBE_URLS.wasm),
+        probeFirstAvailable(STATIC_PROBE_URLS.bootset),
+      ]);
+
+      if (!manifestProbe.res) {
+        setValue(srvEls.manifest, MISSING_LOCAL, 'warn');
+      } else {
+        let detail = 'Ready';
+        try {
+          const manifest = await manifestProbe.res.json();
+          const sideModuleUrls = Array.isArray(manifest && manifest.sideModules) ? manifest.sideModules : [];
+          if (sideModuleUrls.length > 0) {
+            detail = `Ready (${sideModuleUrls.length} side module${sideModuleUrls.length === 1 ? '' : 's'})`;
+          }
+          updateSideModuleDisplay({ sideModuleCount: sideModuleUrls.length, sideModuleUrls });
+        } catch {
+          detail = 'Ready (unparsed JSON)';
+        }
+        setValue(srvEls.manifest, detail, 'ok');
+      }
+
+      if (!wasmProbe.res) {
+        setValue(srvEls.wasm, 'Not built — local file required', 'warn');
+      } else {
+        const bytes = formatByteCount(wasmProbe.res.headers.get('content-length'));
+        setValue(srvEls.wasm, bytes ? `Ready (${bytes})` : 'Ready', 'ok');
+      }
+
+      let shaderPackUrl = null;
+      if (!bootsetProbe.res) {
+        setValue(srvEls.bootset, MISSING_LOCAL, 'warn');
+      } else {
+        setValue(srvEls.bootset, 'Ready', 'ok');
+        try {
+          const bootset = await bootsetProbe.res.json();
+          if (bootset && typeof bootset === 'object' && typeof bootset.shaderPackUrl === 'string') {
+            shaderPackUrl = bootset.shaderPackUrl;
+          }
+        } catch {
+          // Bootset present but unreadable: leave shader packs to the index probe below.
+        }
+      }
+
+      if (!shaderPackUrl) {
+        const shaderIndex = await probeFirstAvailable(STATIC_PROBE_URLS.shaderIndex);
+        if (!shaderIndex.res) {
+          setValue(srvEls.shaders, 'Not configured', 'warn');
+          return;
+        }
+        try {
+          const index = await shaderIndex.res.json();
+          const count = Array.isArray(index)
+            ? index.length
+            : Array.isArray(index && index.packs)
+              ? index.packs.length
+              : 0;
+          setValue(
+            srvEls.shaders,
+            count > 0 ? `${count} pack${count === 1 ? '' : 's'}` : 'Empty index',
+            count > 0 ? 'ok' : 'warn'
+          );
+        } catch {
+          setValue(srvEls.shaders, 'Unreadable index', 'err');
+        }
+        return;
+      }
+
+      try {
+        const res = await probeFetch(new URL(shaderPackUrl, document.baseURI).href, { method: 'HEAD' });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const bytes = formatByteCount(res.headers.get('content-length'));
+        setValue(srvEls.shaders, bytes ? `Ready (${bytes})` : 'Ready', 'ok');
+      } catch {
+        setValue(srvEls.shaders, MISSING_LOCAL, 'warn');
+      }
+    }
+
+    async function refreshServerStatus() {
+      const servedLocally = await refreshServerStatusFromEndpoint();
+      if (!servedLocally) {
+        await refreshServerStatusFromStaticHost();
       }
     }
 
@@ -1251,6 +1438,13 @@
       togglePointerLock: () => togglePointerLockFromUi(),
     };
     window.playgta6Hud = hudApi;
+    // Startup errors collected before the HUD existed (see the head script) are surfaced
+    // now instead of disappearing into the console.
+    if (Array.isArray(window.__playgta6StartupErrors) && window.__playgta6StartupErrors.length > 0) {
+      for (const message of window.__playgta6StartupErrors) {
+        appendLog(`Startup error: ${message}`, 'error');
+      }
+    }
     window.playgta6App = null;
     window.playgta6HudController = null;
     window.playgta6GpuBootPanel = null;
@@ -1262,6 +1456,82 @@
     refreshStatusBtn.addEventListener('click', () => {
       refreshServerStatus();
     });
+
+    function setLocalAssetsStatus(text) {
+      if (localAssetsStatusEl) localAssetsStatusEl.textContent = text;
+    }
+
+    async function refreshLocalAssetSummary() {
+      if (!opfsSupported()) {
+        setLocalAssetsStatus('OPFS is unavailable in this browser, so local files cannot be stored here.');
+        return;
+      }
+      const assets = await listLocalAssets();
+      if (assets.length === 0) {
+        setLocalAssetsStatus(
+          'No local files stored. Pick guest_manifest.json and your .wasm files; they stay in this browser only (OPFS) and are served back at ./dist/ URLs.'
+        );
+        return;
+      }
+      const totalBytes = assets.reduce((sum, asset) => sum + (Number(asset.bytes) || 0), 0);
+      const size = formatByteCount(totalBytes);
+      setLocalAssetsStatus(
+        `Stored ${assets.length} file${assets.length === 1 ? '' : 's'}${size ? ` (${size})` : ''}: ${assets
+          .map((asset) => asset.name)
+          .join(', ')}. Served by the service worker at ./dist/.`
+      );
+    }
+
+    if (loadLocalAssetsBtn) {
+      loadLocalAssetsBtn.addEventListener('click', async () => {
+        loadLocalAssetsBtn.disabled = true;
+        try {
+          const files = await pickLocalFiles();
+          if (!files || files.length === 0) return;
+          const { saved, skipped } = await saveLocalAssets(files);
+          if (saved.length > 0) {
+            appendLog(
+              `Stored ${saved.length} local file${saved.length === 1 ? '' : 's'} in browser storage: ${saved
+                .map((file) => file.name)
+                .join(', ')}`,
+              'ok'
+            );
+          }
+          if (skipped.length > 0) {
+            appendLog(
+              `Skipped ${skipped.length} file${skipped.length === 1 ? '' : 's'}: ${skipped
+                .map((file) => `${file.name} (${file.reason})`)
+                .join(', ')}`,
+              'warn'
+            );
+          }
+          await refreshLocalAssetSummary();
+          await refreshServerStatus();
+        } catch (err) {
+          appendLog(`Could not store local files: ${err?.message || err}`, 'error');
+        } finally {
+          loadLocalAssetsBtn.disabled = false;
+        }
+      });
+    }
+
+    if (clearLocalAssetsBtn) {
+      clearLocalAssetsBtn.addEventListener('click', async () => {
+        clearLocalAssetsBtn.disabled = true;
+        try {
+          const cleared = await clearLocalAssets();
+          appendLog(cleared ? 'Cleared local files from browser storage.' : 'No local files to clear.', 'info');
+          await refreshLocalAssetSummary();
+          await refreshServerStatus();
+        } catch (err) {
+          appendLog(`Could not clear local files: ${err?.message || err}`, 'error');
+        } finally {
+          clearLocalAssetsBtn.disabled = false;
+        }
+      });
+    }
+
+    void refreshLocalAssetSummary();
 
     clearLogBtn.addEventListener('click', (ev) => {
       ev.preventDefault();
@@ -1461,9 +1731,6 @@
     setBadge(capEls.gamepad, caps.gamepad, 'Gamepad API available', 'Gamepad API unavailable');
 
     const missingRequiredCaps = [];
-    if (!caps.coi || !caps.sab) {
-      missingRequiredCaps.push('COOP/COEP (SharedArrayBuffer)');
-    }
     if (!caps.webgpu) {
       missingRequiredCaps.push('WebGPU');
     }
@@ -1478,19 +1745,24 @@
 
     refreshServerStatus();
 
+    // Cross-origin isolation is preferred (the coordinator prefers SharedArrayBuffer), but it is
+    // not a hard gate: the input bridge and GPU ring fall back to ArrayBuffer. Blocking here used
+    // to leave static-host visitors on "Booting..." with every diagnostics button unbound.
     if (!caps.coi || !caps.sab) {
-      bootCompleted = true;
-      window.clearInterval(elapsedTimer);
-      if (bootStageEl) bootStageEl.textContent = 'BLOCKED';
-      setStatus('Missing COOP/COEP', 'error');
-      appendLog('Serve via server/serve_local.py so COOP/COEP headers enable SharedArrayBuffer.', 'error');
-    } else {
+      appendLog(
+        'Cross-origin isolation unavailable: SharedArrayBuffer disabled (degraded mode). ' +
+          'Reload once if the isolation service worker just registered; otherwise serve via server/serve_local.py.',
+        'warn'
+      );
+    }
+
+    if (caps.webgpu) {
       const app = bootstrapPlayGta6App({
         canvas,
         splashContainer: splashOverlayRoot,
         gpuBootPanelRoot,
         hud: hudApi,
-        dataBase: `${location.origin}/data/`,
+        dataBase: new URL('./data/', document.baseURI).href,
         defaultHoldUntilVisible: true,
       });
 
