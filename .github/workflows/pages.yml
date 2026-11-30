@@ -1,5 +1,9 @@
 name: Deploy web client to GitHub Pages
 
+# Publishes the browser shell in web/ to Pages. The guest build (web/dist) is
+# gitignored and produced from the game files locally, so the published page
+# boots without a client until one is built.
+
 on:
   push:
     branches: [main]
